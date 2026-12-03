@@ -1,5 +1,6 @@
 ﻿using AGVROSEmulator.GPMRosMessageNet.Actions;
 using AGVROSEmulator.GPMRosMessageNet.Messages;
+using AGVROSEmulator.GPMRosMessageNet.Messages.SickMsg;
 using AGVROSEmulator.GPMRosMessageNet.Services;
 using AGVROSEmulator.IOModule;
 using Newtonsoft.Json;
@@ -23,6 +24,7 @@ namespace AGVROSEmulator.AGVRos
             AdvertiseServices();
             InitNewTaskCommandActionServer();
             PublishModuleInfo();
+            PublishLocalization();
         }
 
         private void Protocol_OnClosed(object? sender, EventArgs e)
@@ -75,6 +77,39 @@ namespace AGVROSEmulator.AGVRos
                     moduleInfo.reader.tagID = (uint)actionServer.barcodeReadTag;
                     moduleInfo.reader.theta = actionServer.currentAngle;
                     rosSocket.Publish(id, moduleInfo);
+                    await Task.Delay(100).ConfigureAwait(false);
+                }
+            });
+        }
+
+        /// <summary>
+        /// 車載訂閱 localizationcontroller/out/localizationcontroller_result_message_0502。
+        /// loc_status 10 為定位正常；map_match_status 90 為比對率 0.9（Good）。
+        /// </summary>
+        private void PublishLocalization()
+        {
+            string id = rosSocket.Advertise<LocalizationControllerResultMessage0502>(
+                "localizationcontroller/out/localizationcontroller_result_message_0502");
+            ulong telegramCount = 0;
+            _ = Task.Run(async () =>
+            {
+                while (true)
+                {
+                    telegramCount++;
+                    long xMillimeters = (long)Math.Round(actionServer.currentCoordination.x * 1000.0);
+                    long yMillimeters = (long)Math.Round(actionServer.currentCoordination.y * 1000.0);
+                    int headingMillidegrees = (int)Math.Round(actionServer.currentAngle * 1000.0);
+                    rosSocket.Publish(id, new LocalizationControllerResultMessage0502
+                    {
+                        telegram_count = telegramCount,
+                        timestamp = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000UL,
+                        x = xMillimeters,
+                        y = yMillimeters,
+                        heading = headingMillidegrees,
+                        loc_status = 10,
+                        map_match_status = 90,
+                        sync_timestamp_valid = 1
+                    });
                     await Task.Delay(100).ConfigureAwait(false);
                 }
             });
@@ -213,14 +248,53 @@ namespace AGVROSEmulator.AGVRos
         private bool SetCurrentTagRequestHandler(SetcurrentTagIDRequest tin, out SetcurrentTagIDResponse tout)
         {
             Console.WriteLine("定位:" + JsonConvert.SerializeObject(tin));
-            tout = new SetcurrentTagIDResponse(true);
+            bool localized = TryLocalize(tin.tagID, tin.X, tin.Y, tin.angle, out string error);
+            tout = new SetcurrentTagIDResponse(localized);
+            if (!localized)
+                Console.WriteLine(error);
+            return true;
+        }
 
-            actionServer.lastVisitedTag = tin.tagID;
-            actionServer.currentCoordination = new RosSharp.RosBridgeClient.MessageTypes.Geometry.Point(tin.X, tin.Y, 0);
-            actionServer.currentAngle = tin.angle;
-            actionServer.barcodeReadTag = tin.tagID;
+        /// <summary>目前模擬車位置。模擬器尚未初始化時回傳 null。</summary>
+        public AgvPose GetPose()
+        {
+            if (actionServer == null)
+                return null;
 
-            Console.WriteLine($"{actionServer.lastVisitedTag} ({actionServer.currentCoordination.x},{actionServer.currentCoordination.y})");
+            return new AgvPose
+            {
+                TagId = actionServer.lastVisitedTag,
+                X = actionServer.currentCoordination.x,
+                Y = actionServer.currentCoordination.y,
+                Angle = actionServer.currentAngle,
+                Running = actionServer.isRunning,
+                BatteryLevel = moduleInfo.Battery == null ? (byte)0 : moduleInfo.Battery.batteryLevel
+            };
+        }
+
+        /// <summary>
+        /// 把模擬車放到指定站號與座標。定位訊息與 /module_information 都會跟著這組值走。
+        /// </summary>
+        public bool TryLocalize(int tagId, double x, double y, double angle, out string error)
+        {
+            if (actionServer == null)
+            {
+                error = "模擬器尚未連上 rosbridge。";
+                return false;
+            }
+
+            if (tagId < 0 || tagId > ushort.MaxValue)
+            {
+                error = "站號必須介於 0 到 65535。";
+                return false;
+            }
+
+            actionServer.lastVisitedTag = tagId;
+            actionServer.currentCoordination = new RosSharp.RosBridgeClient.MessageTypes.Geometry.Point(x, y, 0);
+            actionServer.currentAngle = angle;
+            actionServer.barcodeReadTag = tagId;
+            error = null;
+            Console.WriteLine($"定位 {tagId} ({x},{y}) {angle}°");
             return true;
         }
 
