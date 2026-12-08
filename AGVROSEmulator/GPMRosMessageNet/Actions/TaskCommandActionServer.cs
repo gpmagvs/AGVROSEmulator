@@ -160,9 +160,32 @@ namespace AGVROSEmulator.GPMRosMessageNet.Actions
 
                 _replan_flag = false;
 
-                var index = points.FindIndex(pt => pt.Tag == lastVisitedTag);
+                // 只有「Tag 對上且座標也接近」才從中間接續。
+                // 否則整段重跑——虛擬 Point_ID 跨訂單會重用，單靠 Tag 會誤 Skip 略過前段。
+                int index = points.FindIndex(pt => pt.Tag == lastVisitedTag);
+                if (index < 0)
+                {
+                    PointsToAppend = points.ToList();
+                }
+                else
+                {
+                    Point matched = points[index];
+                    double dx = currentCoordination.x - matched.X;
+                    double dy = currentCoordination.y - matched.Y;
+                    double distance = Math.Sqrt(dx * dx + dy * dy);
+                    const double continueToleranceMeters = 0.5;
+                    if (distance > continueToleranceMeters)
+                    {
+                        Console.WriteLine(
+                            $"Path resume ignored: tag={lastVisitedTag} matched index={index} but distance={distance:F3}m > {continueToleranceMeters}m. Replay full path.");
+                        PointsToAppend = points.ToList();
+                    }
+                    else
+                    {
+                        PointsToAppend = points.Skip(index).ToList();
+                    }
+                }
 
-                PointsToAppend = points.Skip(index).ToList();
                 lastPathEndTag = points.Count == 0 ? lastPathEndTag : points.Last().Tag;
 
                 UpdateAndPublishStatus(ActionStatus.PENDING);
